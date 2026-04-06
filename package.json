@@ -1,0 +1,16 @@
+{
+  "name": "forceatlas2-gpu",
+  "version": "1.0.0",
+  "description": "ForceAtlas2 graph layout powered by WebGPU and WebGL2",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.52",
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}
