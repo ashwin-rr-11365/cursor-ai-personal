@@ -1,8 +1,9 @@
 /**
  * Unified ForceAtlas2 GPU layout API.
  *
- * Automatically selects WebGPU when available, falling back to WebGL2.
- * Callers may also force a specific backend.
+ * Automatically selects WebGPU when available, falling back to WebGL2 and
+ * finally to the CPU reference implementation. Callers may also force a
+ * specific backend.
  */
 
 import {
@@ -16,16 +17,18 @@ import {
 } from "../types/graph-types";
 import { forceAtlas2WebGPU } from "./webgpu";
 import { forceAtlas2WebGL2 } from "./webgl2";
+import { forceAtlas2CPU, iterate, graphToMatrices, PPN, NODE_X, NODE_Y } from "./reference";
 
 export { forceAtlas2WebGPU } from "./webgpu";
 export { forceAtlas2WebGL2 } from "./webgl2";
+export { forceAtlas2CPU, iterate, graphToMatrices } from "./reference";
 
-function rawToNodeLayouts(raw: Float32Array, numNodes: number): NodeLayout[] {
+function rawToNodeLayouts(raw: Float32Array, numNodes: number, stride: number, xOff = 0, yOff = 1): NodeLayout[] {
     const out: NodeLayout[] = new Array(numNodes);
     for (let i = 0; i < numNodes; i++) {
         out[i] = {
-            x: raw[i * NODE_FIELDS],
-            y: raw[i * NODE_FIELDS + 1],
+            x: raw[i * stride + xOff],
+            y: raw[i * stride + yOff],
         };
     }
     return out;
@@ -43,25 +46,23 @@ export interface ForceAtlas2RunOptions {
 }
 
 /**
- * Run ForceAtlas2 layout on the GPU.
+ * Run ForceAtlas2 layout on the GPU (or the CPU reference as a last resort).
  *
  * Returns final node positions plus the backend that was used.
  */
-export async function forceAtlas2Layout(
-    run: ForceAtlas2RunOptions,
-): Promise<ForceAtlas2Result> {
+export async function forceAtlas2Layout(run: ForceAtlas2RunOptions): Promise<ForceAtlas2Result> {
     const opts: ForceAtlas2Options = { ...DEFAULT_OPTIONS, ...run.options };
     const graph = run.graph;
 
-    let backend: Backend = run.backend ?? "webgpu";
-
-    // Auto-detect if no preference
-    if (!run.backend) {
-        if (typeof navigator !== "undefined" && "gpu" in navigator) {
-            backend = "webgpu";
-        } else {
-            backend = "webgl2";
-        }
+    let backend: Backend;
+    if (run.backend) {
+        backend = run.backend;
+    } else if (typeof navigator !== "undefined" && "gpu" in navigator) {
+        backend = "webgpu";
+    } else if (typeof document !== "undefined") {
+        backend = "webgl2";
+    } else {
+        backend = "cpu";
     }
 
     if (backend === "webgpu") {
@@ -76,26 +77,34 @@ export async function forceAtlas2Layout(
         }
         const raw = await forceAtlas2WebGPU(device, graph, opts);
         return {
-            nodes: rawToNodeLayouts(raw, graph.nodes.length),
+            nodes: rawToNodeLayouts(raw, graph.nodes.length, NODE_FIELDS),
             backend: "webgpu",
         };
     }
 
-    // WebGL2
-    let gl = run.glContext;
-    if (!gl) {
-        if (typeof document === "undefined") {
-            throw new Error("WebGL2 requires a DOM environment (or provide a glContext)");
+    if (backend === "webgl2") {
+        let gl = run.glContext;
+        if (!gl) {
+            if (typeof document === "undefined") {
+                throw new Error("WebGL2 requires a DOM environment (or provide a glContext)");
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = 1;
+            canvas.height = 1;
+            gl = (canvas.getContext("webgl2") as WebGL2RenderingContext | null) ?? undefined;
+            if (!gl) throw new Error("WebGL2 is not available");
         }
-        const canvas = document.createElement("canvas");
-        canvas.width = 1;
-        canvas.height = 1;
-        gl = canvas.getContext("webgl2") as WebGL2RenderingContext | null ?? undefined;
-        if (!gl) throw new Error("WebGL2 is not available");
+        const raw = await forceAtlas2WebGL2(gl, graph, opts);
+        return {
+            nodes: rawToNodeLayouts(raw, graph.nodes.length, NODE_FIELDS),
+            backend: "webgl2",
+        };
     }
-    const raw = await forceAtlas2WebGL2(gl, graph, opts);
+
+    // CPU reference (10-field matrix layout)
+    const raw = forceAtlas2CPU(graph, opts);
     return {
-        nodes: rawToNodeLayouts(raw, graph.nodes.length),
-        backend: "webgl2",
+        nodes: rawToNodeLayouts(raw, graph.nodes.length, PPN, NODE_X, NODE_Y),
+        backend: "cpu",
     };
 }

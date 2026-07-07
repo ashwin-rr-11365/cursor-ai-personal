@@ -1,4 +1,11 @@
-export { forceAtlas2Layout, forceAtlas2WebGPU, forceAtlas2WebGL2 } from "./forceatlas2";
+export {
+    forceAtlas2Layout,
+    forceAtlas2WebGPU,
+    forceAtlas2WebGL2,
+    forceAtlas2CPU,
+    iterate,
+    graphToMatrices,
+} from "./forceatlas2";
 export type {
     ForceAtlas2RunOptions,
 } from "./forceatlas2";

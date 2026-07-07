@@ -1,24 +1,27 @@
 /**
  * @author ashwin.rr
  * @team APM
- * @description WebGL2 GPGPU ForceAtlas2 layout using transform-feedback
- *   and floating-point textures for force accumulation.
+ * @description WebGL2 GPGPU ForceAtlas2 fallback with full graphology
+ *   feature parity (adjustSizes, linLogMode, outboundAttractionDistribution,
+ *   strongGravityMode, edgeWeightInfluence, fixed nodes).
  *
- * Strategy:
- *   WebGL2 has no compute shaders, so we emulate GPGPU with:
- *   1. **Data textures** – node/edge data is stored in RGBA32F textures.
- *   2. **Fullscreen-quad passes** – a fragment shader reads data textures
- *      and writes force / position updates to an FBO.
- *   3. **Ping-pong FBOs** – double-buffered node state.
+ * WebGL2 has no compute shaders, so GPGPU is emulated with:
+ *   1. **Data textures** — node/edge/CSR data stored in RGBA32F / R32F textures.
+ *   2. **Fullscreen passes** — fragment shaders read the data textures and
+ *      write force / position updates to float FBOs.
+ *   3. **Ping-pong FBOs** — double-buffered node state.
  *
  *   Pass structure per iteration:
- *     Pass 1 (repulsion + gravity): for each fragment (= node) accumulate
- *       repulsion from every other node + gravity. Output → force texture.
- *     Pass 2 (attraction):  for each fragment (= node) iterate its
- *       incident edges via CSR adjacency stored in a texture. Output →
- *       accumulated into the same force texture via additive blending.
- *     Pass 3 (apply force): read node state + force texture, compute
- *       new position. Output → next node state texture.
+ *     Pass 1 (repulsion + gravity): one fragment per node, O(N) loop.
+ *     Pass 2 (attraction): one fragment per node, iterates its incident
+ *       edges via CSR adjacency, additively blended onto the force texture.
+ *     Pass 3 (apply): integrates forces into new node state.
+ *
+ * Option flags are baked into the GLSL source (they are constant per run).
+ * barnesHutOptimize is NOT supported here: rebuilding the quadtree needs a
+ * synchronous position readback every iteration, which stalls the WebGL
+ * pipeline; the flag falls back to exact O(N²) repulsion with a warning
+ * (same layout semantics, more accurate, slower for very large graphs).
  *
  * @reference https://github.com/graphology/graphology/blob/master/src/layout-forceatlas2/iterate.js
  */
@@ -27,8 +30,9 @@ import {
     IGraph,
     ForceAtlas2Options,
     NODE_FIELDS,
+    EDGE_FIELDS,
 } from "../types/graph-types";
-import { processGraphData, packOptions } from "./common";
+import { processGraphData, CSR_DIR_BIT } from "./common";
 
 // ── GL helpers ────────────────────────────────────────────────────────
 
@@ -44,11 +48,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
     return s;
 }
 
-function linkProgram(
-    gl: WebGL2RenderingContext,
-    vs: string,
-    fs: string,
-): WebGLProgram {
+function linkProgram(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgram {
     const p = gl.createProgram()!;
     gl.attachShader(p, compileShader(gl, gl.VERTEX_SHADER, vs));
     gl.attachShader(p, compileShader(gl, gl.FRAGMENT_SHADER, fs));
@@ -80,34 +80,27 @@ function createDataTexture(
 }
 
 /**
- * Pack node data into an RGBA texture.
- * Each node occupies 2 texels:
+ * Pack node data into an RGBA texture; each node occupies 2 texels:
  *   texel 0: (x, y, dx, dy)
- *   texel 1: (mass, convergence, size, 0)
+ *   texel 1: (mass, convergence, size, fixed)
  */
 function packNodesToTexture(nodeArr: Float32Array, numNodes: number): { data: Float32Array; width: number; height: number } {
-    const texelsPerNode = 2;
-    const totalTexels = numNodes * texelsPerNode;
+    const totalTexels = numNodes * 2;
     const width = Math.min(totalTexels, 2048);
     const height = Math.ceil(totalTexels / width);
     const data = new Float32Array(width * height * 4);
 
     for (let i = 0; i < numNodes; i++) {
         const nOff = i * NODE_FIELDS;
-        const t0 = i * texelsPerNode;
-        const t1 = t0 + 1;
-
-        // texel 0
-        data[t0 * 4 + 0] = nodeArr[nOff + 0]; // x
-        data[t0 * 4 + 1] = nodeArr[nOff + 1]; // y
-        data[t0 * 4 + 2] = nodeArr[nOff + 2]; // dx
-        data[t0 * 4 + 3] = nodeArr[nOff + 3]; // dy
-
-        // texel 1
-        data[t1 * 4 + 0] = nodeArr[nOff + 4]; // mass
-        data[t1 * 4 + 1] = nodeArr[nOff + 5]; // convergence
-        data[t1 * 4 + 2] = nodeArr[nOff + 6]; // size
-        data[t1 * 4 + 3] = 0;
+        const t0 = i * 2 * 4;
+        data[t0 + 0] = nodeArr[nOff + 0]; // x
+        data[t0 + 1] = nodeArr[nOff + 1]; // y
+        data[t0 + 2] = nodeArr[nOff + 2]; // dx
+        data[t0 + 3] = nodeArr[nOff + 3]; // dy
+        data[t0 + 4] = nodeArr[nOff + 4]; // mass
+        data[t0 + 5] = nodeArr[nOff + 5]; // convergence
+        data[t0 + 6] = nodeArr[nOff + 6]; // size
+        data[t0 + 7] = nodeArr[nOff + 7]; // fixed
     }
 
     return { data, width, height };
@@ -117,78 +110,105 @@ function packNodesToTexture(nodeArr: Float32Array, numNodes: number): { data: Fl
 
 const FULLSCREEN_QUAD_VS = /* glsl */ `#version 300 es
 precision highp float;
-out vec2 vUV;
 void main() {
     // Fullscreen triangle trick: 3 vertices cover the screen
     float x = float((gl_VertexID & 1) << 2) - 1.0;
     float y = float((gl_VertexID & 2) << 1) - 1.0;
-    vUV = vec2(x, y) * 0.5 + 0.5;
     gl_Position = vec4(x, y, 0.0, 1.0);
 }
 `;
 
+interface BakedFlags {
+    adjustSizes: boolean;
+    linLogMode: boolean;
+    outbound: boolean;
+    strongGravity: boolean;
+}
+
+function glslFlags(flags: BakedFlags): string {
+    return /* glsl */ `
+const bool ADJUST_SIZES = ${flags.adjustSizes};
+const bool LIN_LOG = ${flags.linLogMode};
+const bool OUTBOUND = ${flags.outbound};
+const bool STRONG_GRAVITY = ${flags.strongGravity};
+const float MAX_FORCE = 10.0;
+`;
+}
+
 /**
- * Repulsion + Gravity fragment shader.
- * Each fragment = one node. Output = (forceX, forceY, 0, 0).
+ * Repulsion + gravity: one fragment per node, output (forceX, forceY, 0, 0).
  */
-function buildRepGravFS(numNodes: number): string {
+function buildRepGravFS(flags: BakedFlags): string {
     return /* glsl */ `#version 300 es
 precision highp float;
-
+precision highp int;
+${glslFlags(flags)}
 uniform sampler2D uNodes;
 uniform int uNumNodes;
-uniform int uTexWidth;
+uniform int uTexWidth;      // force texture width (1 texel per node)
+uniform int uNodeTexWidth;  // node texture width (2 texels per node)
 
 uniform float uScalingRatio;
 uniform float uGravity;
-uniform float uStrongGravity;
 
-in vec2 vUV;
 layout(location = 0) out vec4 outForce;
 
-ivec2 texelCoord(int linearIndex) {
-    return ivec2(linearIndex % uTexWidth, linearIndex / uTexWidth);
+ivec2 nodeTexel(int idx) {
+    return ivec2(idx % uNodeTexWidth, idx / uNodeTexWidth);
 }
 
 void main() {
-    int pixelIndex = int(gl_FragCoord.x) + int(gl_FragCoord.y) * uTexWidth;
-    int nodeIndex = pixelIndex; // 1 pixel per node in force texture
+    int nodeIndex = int(gl_FragCoord.x) + int(gl_FragCoord.y) * uTexWidth;
     if (nodeIndex >= uNumNodes) { discard; }
 
-    int t0 = nodeIndex * 2;
-    vec4 myPosVel = texelFetch(uNodes, texelCoord(t0), 0);
-    vec4 myProps  = texelFetch(uNodes, texelCoord(t0 + 1), 0);
+    vec4 myPosVel = texelFetch(uNodes, nodeTexel(nodeIndex * 2), 0);
+    vec4 myProps  = texelFetch(uNodes, nodeTexel(nodeIndex * 2 + 1), 0);
 
-    vec2 myPos  = myPosVel.xy;
+    vec2 myPos   = myPosVel.xy;
     float myMass = myProps.x;
+    float mySize = myProps.z;
 
     vec2 acc = vec2(0.0);
+    float coefficient = uScalingRatio;
 
     for (int i = 0; i < uNumNodes; i++) {
-        if (i == nodeIndex) continue;
-        int it0 = i * 2;
-        vec4 otherPosVel = texelFetch(uNodes, texelCoord(it0), 0);
-        vec4 otherProps  = texelFetch(uNodes, texelCoord(it0 + 1), 0);
+        vec4 otherPosVel = texelFetch(uNodes, nodeTexel(i * 2), 0);
+        vec4 otherProps  = texelFetch(uNodes, nodeTexel(i * 2 + 1), 0);
 
         vec2 d = myPos - otherPosVel.xy;
-        float dist2 = dot(d, d);
-        if (dist2 > 0.0) {
-            float factor = (uScalingRatio * myMass * otherProps.x) / dist2;
-            acc += d * factor;
+
+        if (ADJUST_SIZES) {
+            // Anticollision Linear Repulsion. Self/coincident pairs
+            // contribute d * factor = 0, like the reference.
+            float dist = length(d) - mySize - otherProps.z;
+            if (dist > 0.0) {
+                float factor = (coefficient * myMass * otherProps.x) / dist / dist;
+                acc += d * factor;
+            } else if (dist < 0.0) {
+                float factor = 100.0 * coefficient * myMass * otherProps.x;
+                acc += d * factor;
+            }
+        } else {
+            // Linear Repulsion
+            float dist2 = dot(d, d);
+            if (dist2 > 0.0) {
+                float factor = (coefficient * myMass * otherProps.x) / dist2;
+                acc += d * factor;
+            }
         }
     }
 
-    // Gravity
+    // Gravity (fused)
     float g = uGravity / uScalingRatio;
     float distOrigin = length(myPos);
     if (distOrigin > 0.0) {
-        float gFactor;
-        if (uStrongGravity > 0.5) {
-            gFactor = uScalingRatio * myMass * g;
+        float factor;
+        if (STRONG_GRAVITY) {
+            factor = coefficient * myMass * g;
         } else {
-            gFactor = (uScalingRatio * myMass * g) / distOrigin;
+            factor = (coefficient * myMass * g) / distOrigin;
         }
-        acc -= myPos * gFactor;
+        acc -= myPos * factor;
     }
 
     outForce = vec4(acc, 0.0, 0.0);
@@ -197,95 +217,98 @@ void main() {
 }
 
 /**
- * Attraction fragment shader using CSR adjacency.
- * This uses additive blending on the force texture.
- * Each fragment = one node. It iterates only edges incident to that node.
+ * Attraction via CSR gather: one fragment per node, iterating only its
+ * incident edges; additively blended onto the force texture.
+ * Edge weights arrive pre-exponentiated (ewc), so factors are identical no
+ * matter which endpoint computes them.
  */
-function buildAttractionFS(maxDegree: number): string {
+function buildAttractionFS(flags: BakedFlags): string {
     return /* glsl */ `#version 300 es
 precision highp float;
-
+precision highp int;
+${glslFlags(flags)}
 uniform sampler2D uNodes;
-uniform sampler2D uCSROffsets;  // R32F: prefix-sum offsets
-uniform sampler2D uCSREdgeIdx; // R32F: edge indices
-uniform sampler2D uCSRDirs;    // R32F: 0.0 = source, 1.0 = target
-uniform sampler2D uEdges;      // RGBA32F: (source, target, weight, 0)
+uniform sampler2D uCSROffsets;  // R32F prefix offsets
+uniform sampler2D uCSREdgeIdx;  // R32F edge indices
+uniform sampler2D uCSRDirs;     // R32F 0.0 = node is source, 1.0 = target
+uniform sampler2D uEdges;       // RGBA32F (source, target, ewc, 0)
 
 uniform int uNumNodes;
 uniform int uTexWidth;
+uniform int uNodeTexWidth;
 uniform int uCSRWidth;
+uniform int uOffsetsWidth;
 uniform int uEdgeTexWidth;
 
-uniform float uEdgeWeightInfluence;
-uniform float uLinLogMode;
+uniform float uAttractionCoefficient;
 
-in vec2 vUV;
 layout(location = 0) out vec4 outForce;
 
-ivec2 nodeTexelCoord(int idx) {
-    return ivec2(idx % uTexWidth, idx / uTexWidth);
-}
-ivec2 csrTexelCoord(int idx) {
-    return ivec2(idx % uCSRWidth, idx / uCSRWidth);
-}
-ivec2 edgeTexelCoord(int idx) {
-    return ivec2(idx % uEdgeTexWidth, idx / uEdgeTexWidth);
-}
+ivec2 nodeTexel(int idx) { return ivec2(idx % uNodeTexWidth, idx / uNodeTexWidth); }
+ivec2 csrTexel(int idx) { return ivec2(idx % uCSRWidth, idx / uCSRWidth); }
+ivec2 offsetsTexel(int idx) { return ivec2(idx % uOffsetsWidth, idx / uOffsetsWidth); }
+ivec2 edgeTexel(int idx) { return ivec2(idx % uEdgeTexWidth, idx / uEdgeTexWidth); }
 
 void main() {
-    int pixelIndex = int(gl_FragCoord.x) + int(gl_FragCoord.y) * uTexWidth;
-    int nodeIndex = pixelIndex;
+    int nodeIndex = int(gl_FragCoord.x) + int(gl_FragCoord.y) * uTexWidth;
     if (nodeIndex >= uNumNodes) { discard; }
 
-    int t0 = nodeIndex * 2;
-    vec4 myPosVel = texelFetch(uNodes, nodeTexelCoord(t0), 0);
-    vec2 myPos = myPosVel.xy;
-
-    float csrStart = texelFetch(uCSROffsets, csrTexelCoord(nodeIndex), 0).r;
-    float csrEnd   = texelFetch(uCSROffsets, csrTexelCoord(nodeIndex + 1), 0).r;
-
-    int start = int(csrStart);
-    int end   = int(csrEnd);
+    int start = int(texelFetch(uCSROffsets, offsetsTexel(nodeIndex), 0).r);
+    int end   = int(texelFetch(uCSROffsets, offsetsTexel(nodeIndex + 1), 0).r);
 
     vec2 acc = vec2(0.0);
 
     for (int ci = start; ci < end; ci++) {
-        float edgeIdxF = texelFetch(uCSREdgeIdx, csrTexelCoord(ci), 0).r;
-        float dirF     = texelFetch(uCSRDirs, csrTexelCoord(ci), 0).r;
-        int edgeIdx    = int(edgeIdxF);
-        bool isTarget  = dirF > 0.5;
+        int edgeIdx   = int(texelFetch(uCSREdgeIdx, csrTexel(ci), 0).r);
+        bool isTarget = texelFetch(uCSRDirs, csrTexel(ci), 0).r > 0.5;
 
-        vec4 edgeData = texelFetch(uEdges, edgeTexelCoord(edgeIdx), 0);
-        int otherIdx;
-        if (isTarget) {
-            otherIdx = int(edgeData.x); // source
-        } else {
-            otherIdx = int(edgeData.y); // target
-        }
+        vec4 edgeData = texelFetch(uEdges, edgeTexel(edgeIdx), 0);
+        int srcIdx = int(edgeData.x);
+        int tgtIdx = int(edgeData.y);
+        float ewc  = edgeData.z;
 
-        int ot0 = otherIdx * 2;
-        vec4 otherPosVel = texelFetch(uNodes, nodeTexelCoord(ot0), 0);
-        vec2 d = myPos - otherPosVel.xy;
+        vec4 srcPos   = texelFetch(uNodes, nodeTexel(srcIdx * 2), 0);
+        vec4 srcProps = texelFetch(uNodes, nodeTexel(srcIdx * 2 + 1), 0);
+        vec4 tgtPos   = texelFetch(uNodes, nodeTexel(tgtIdx * 2), 0);
+        vec4 tgtProps = texelFetch(uNodes, nodeTexel(tgtIdx * 2 + 1), 0);
 
-        float w = edgeData.z;
-        float ewc = pow(w, uEdgeWeightInfluence);
+        float xDist = srcPos.x - tgtPos.x;
+        float yDist = srcPos.y - tgtPos.y;
 
-        float factor;
-        if (uLinLogMode > 0.5) {
-            float dist = length(d);
-            if (dist > 0.0) {
-                factor = -ewc * log(1.0 + dist) / dist;
+        float fdist;
+        float factor = 0.0;
+
+        if (ADJUST_SIZES) {
+            fdist = sqrt(xDist * xDist + yDist * yDist) - srcProps.z - tgtProps.z;
+            if (LIN_LOG) {
+                if (fdist > 0.0) {
+                    factor = (-uAttractionCoefficient * ewc * log(1.0 + fdist)) / fdist;
+                    if (OUTBOUND) { factor = factor / srcProps.x; }
+                }
             } else {
-                factor = 0.0;
+                if (fdist > 0.0) {
+                    factor = -uAttractionCoefficient * ewc;
+                    if (OUTBOUND) { factor = factor / srcProps.x; }
+                }
             }
         } else {
-            factor = -ewc;
+            fdist = sqrt(xDist * xDist + yDist * yDist);
+            if (LIN_LOG) {
+                if (fdist > 0.0) {
+                    factor = (-uAttractionCoefficient * ewc * log(1.0 + fdist)) / fdist;
+                    if (OUTBOUND) { factor = factor / srcProps.x; }
+                }
+            } else {
+                // Linear attraction always applies (reference sets fdist = 1)
+                fdist = 1.0;
+                factor = -uAttractionCoefficient * ewc;
+                if (OUTBOUND) { factor = factor / srcProps.x; }
+            }
         }
 
-        if (isTarget) {
-            acc -= d * factor;
-        } else {
-            acc += d * factor;
+        if (fdist > 0.0) {
+            vec2 f = vec2(xDist, yDist) * factor;
+            if (isTarget) { acc -= f; } else { acc += f; }
         }
     }
 
@@ -295,29 +318,25 @@ void main() {
 }
 
 /**
- * Apply-force fragment shader. Reads node texture + force texture,
- * writes updated node data to output node texture.
- * Output texel layout matches the input: 2 texels per node.
+ * Apply-force pass: reads node + force textures, writes updated node state
+ * (2 texels per node, same layout as the input).
  */
-const APPLY_FORCE_FS = /* glsl */ `#version 300 es
+function buildApplyForceFS(flags: BakedFlags): string {
+    return /* glsl */ `#version 300 es
 precision highp float;
-
+precision highp int;
+${glslFlags(flags)}
 uniform sampler2D uNodes;
 uniform sampler2D uForces;
 uniform int uNumNodes;
-uniform int uTexWidth;
+uniform int uTexWidth;       // node texture width
 uniform int uForceTexWidth;
 uniform float uSlowDown;
 
-in vec2 vUV;
 layout(location = 0) out vec4 outData;
 
-ivec2 nodeTexelCoord(int idx) {
-    return ivec2(idx % uTexWidth, idx / uTexWidth);
-}
-ivec2 forceTexelCoord(int idx) {
-    return ivec2(idx % uForceTexWidth, idx / uForceTexWidth);
-}
+ivec2 nodeTexel(int idx) { return ivec2(idx % uTexWidth, idx / uTexWidth); }
+ivec2 forceTexel(int idx) { return ivec2(idx % uForceTexWidth, idx / uForceTexWidth); }
 
 void main() {
     int pixelIndex = int(gl_FragCoord.x) + int(gl_FragCoord.y) * uTexWidth;
@@ -326,38 +345,59 @@ void main() {
 
     if (nodeIndex >= uNumNodes) { discard; }
 
-    int t0 = nodeIndex * 2;
-    vec4 posVel = texelFetch(uNodes, nodeTexelCoord(t0), 0);
-    vec4 props  = texelFetch(uNodes, nodeTexelCoord(t0 + 1), 0);
+    vec4 posVel = texelFetch(uNodes, nodeTexel(nodeIndex * 2), 0);
+    vec4 props  = texelFetch(uNodes, nodeTexel(nodeIndex * 2 + 1), 0);
+    vec4 force  = texelFetch(uForces, forceTexel(nodeIndex), 0);
 
-    vec4 force = texelFetch(uForces, forceTexelCoord(nodeIndex), 0);
-    float velX = force.x;
-    float velY = force.y;
-
-    float mass = props.x;
+    float mass        = props.x;
     float convergence = props.y;
-    float sz = props.z;
-    float dx = posVel.z;
-    float dy = posVel.w;
+    float sz          = props.z;
+    float isFixed     = props.w;
+    float oldDx = posVel.z;
+    float oldDy = posVel.w;
 
-    float swinging = mass * sqrt(
-        (dx - velX) * (dx - velX) +
-        (dy - velY) * (dy - velY));
-    float traction = sqrt(
-        (dx + velX) * (dx + velX) +
-        (dy + velY) * (dy + velY)) * 0.5;
-    float nodespeed = (convergence * log(1.0 + traction)) / (1.0 + sqrt(swinging));
-    float newConv = min(1.0, sqrt(nodespeed * (velX * velX + velY * velY) / (1.0 + sqrt(swinging))));
-    float newX = posVel.x + velX * (nodespeed / uSlowDown);
-    float newY = posVel.y + velY * (nodespeed / uSlowDown);
+    float dx = force.x;
+    float dy = force.y;
+
+    float newX = posVel.x;
+    float newY = posVel.y;
+    float newConv = convergence;
+
+    if (ADJUST_SIZES) {
+        if (isFixed != 1.0) {
+            float f = sqrt(dx * dx + dy * dy);
+            if (f > MAX_FORCE) {
+                dx = (dx * MAX_FORCE) / f;
+                dy = (dy * MAX_FORCE) / f;
+            }
+
+            float swinging = mass * sqrt((oldDx - dx) * (oldDx - dx) + (oldDy - dy) * (oldDy - dy));
+            float traction = sqrt((oldDx + dx) * (oldDx + dx) + (oldDy + dy) * (oldDy + dy)) / 2.0;
+            float nodespeed = (0.1 * log(1.0 + traction)) / (1.0 + sqrt(swinging));
+
+            newX = posVel.x + dx * (nodespeed / uSlowDown);
+            newY = posVel.y + dy * (nodespeed / uSlowDown);
+        }
+    } else {
+        if (isFixed != 1.0) {
+            float swinging = mass * sqrt((oldDx - dx) * (oldDx - dx) + (oldDy - dy) * (oldDy - dy));
+            float traction = sqrt((oldDx + dx) * (oldDx + dx) + (oldDy + dy) * (oldDy + dy)) / 2.0;
+            float nodespeed = (convergence * log(1.0 + traction)) / (1.0 + sqrt(swinging));
+
+            newConv = min(1.0, sqrt((nodespeed * (dx * dx + dy * dy)) / (1.0 + sqrt(swinging))));
+            newX = posVel.x + dx * (nodespeed / uSlowDown);
+            newY = posVel.y + dy * (nodespeed / uSlowDown);
+        }
+    }
 
     if (subTexel == 0) {
-        outData = vec4(newX, newY, velX, velY);
+        outData = vec4(newX, newY, dx, dy);
     } else {
-        outData = vec4(mass, newConv, sz, 0.0);
+        outData = vec4(mass, newConv, sz, isFixed);
     }
 }
 `;
+}
 
 // ── Public entry ──────────────────────────────────────────────────────
 
@@ -367,15 +407,31 @@ export async function forceAtlas2WebGL2(
     options: ForceAtlas2Options,
 ): Promise<Float32Array> {
     const iterations = options.iterations ?? 200;
-    const numNodes = graph.nodes.length;
 
-    // Require EXT_color_buffer_float for rendering to float textures
     if (!gl.getExtension("EXT_color_buffer_float")) {
         throw new Error("EXT_color_buffer_float is required for WebGL2 GPGPU");
     }
-    gl.getExtension("OES_texture_float_linear");
 
-    const { nodeArr, edgeArr, csrOffsets, csrEdges, csrDirs } = processGraphData(graph);
+    if (options.barnesHutOptimize) {
+        console.warn(
+            "forceAtlas2WebGL2: barnesHutOptimize is not supported on the WebGL2 backend; " +
+                "falling back to exact O(N²) repulsion. Use the WebGPU or CPU backend for Barnes-Hut.",
+        );
+    }
+
+    const data = processGraphData(graph, options);
+    const { nodeArr, numNodes, numEdges } = data;
+    if (numNodes === 0) return new Float32Array(0);
+
+    const flags: BakedFlags = {
+        adjustSizes: options.adjustSizes,
+        linLogMode: options.linLogMode,
+        outbound: options.outboundAttractionDistribution,
+        strongGravity: options.strongGravityMode,
+    };
+    const attractionCoefficient = options.outboundAttractionDistribution
+        ? data.outboundAttCompensation
+        : 1;
 
     // ── Node textures (ping-pong) ────────────────────────────────────
 
@@ -385,45 +441,46 @@ export async function forceAtlas2WebGL2(
     const nodeTexWidth = nodeTex.width;
     const nodeTexHeight = nodeTex.height;
 
-    // ── Force texture ────────────────────────────────────────────────
+    // ── Force texture (1 texel per node) ─────────────────────────────
 
     const forceTexWidth = Math.min(numNodes, 2048);
     const forceTexHeight = Math.ceil(numNodes / forceTexWidth);
     const forceTex = createDataTexture(gl, forceTexWidth, forceTexHeight, null);
 
-    // ── Edge texture ─────────────────────────────────────────────────
+    // ── Edge texture (source, target, ewc, 0) ────────────────────────
 
-    const numEdges = graph.edges.length;
+    const edgeU32 = new Uint32Array(data.edgeBuf);
+    const edgeF32 = new Float32Array(data.edgeBuf);
     const edgeTexWidth = Math.min(numEdges || 1, 2048);
     const edgeTexHeight = Math.ceil((numEdges || 1) / edgeTexWidth);
     const edgeTexData = new Float32Array(edgeTexWidth * edgeTexHeight * 4);
     for (let i = 0; i < numEdges; i++) {
-        edgeTexData[i * 4 + 0] = edgeArr[i * 3 + 0]; // source
-        edgeTexData[i * 4 + 1] = edgeArr[i * 3 + 1]; // target
-        edgeTexData[i * 4 + 2] = edgeArr[i * 3 + 2]; // weight
-        edgeTexData[i * 4 + 3] = 0;
+        edgeTexData[i * 4 + 0] = edgeU32[i * EDGE_FIELDS + 0];
+        edgeTexData[i * 4 + 1] = edgeU32[i * EDGE_FIELDS + 1];
+        edgeTexData[i * 4 + 2] = edgeF32[i * EDGE_FIELDS + 2];
     }
     const edgeTex = createDataTexture(gl, edgeTexWidth, edgeTexHeight, edgeTexData);
 
-    // ── CSR textures (R32F for integer data packed as float) ─────────
+    // ── CSR textures ─────────────────────────────────────────────────
 
-    const csrLen = csrOffsets.length; // numNodes + 1
-    const csrOffsetsWidth = Math.min(csrLen, 2048);
-    const csrOffsetsHeight = Math.ceil(csrLen / csrOffsetsWidth);
-    const csrOffsetsData = new Float32Array(csrOffsetsWidth * csrOffsetsHeight);
-    for (let i = 0; i < csrLen; i++) csrOffsetsData[i] = csrOffsets[i];
-    const csrOffsetsTex = createDataTexture(gl, csrOffsetsWidth, csrOffsetsHeight, csrOffsetsData, gl.R32F, gl.RED);
+    const csrLen = data.csrOffsets.length; // numNodes + 1
+    const offsetsWidth = Math.min(csrLen, 2048);
+    const offsetsHeight = Math.ceil(csrLen / offsetsWidth);
+    const offsetsData = new Float32Array(offsetsWidth * offsetsHeight);
+    offsetsData.set(data.csrOffsets);
+    const csrOffsetsTex = createDataTexture(gl, offsetsWidth, offsetsHeight, offsetsData, gl.R32F, gl.RED);
 
-    const csrTotal = csrEdges.length;
-    const csrWidth = Math.min(csrTotal || 1, 2048);
-    const csrHeight = Math.ceil((csrTotal || 1) / csrWidth);
-
+    const csrTotal = data.csrEntries.length;
+    const csrWidth = Math.min(csrTotal, 2048);
+    const csrHeight = Math.ceil(csrTotal / csrWidth);
     const csrEdgesData = new Float32Array(csrWidth * csrHeight);
-    for (let i = 0; i < csrTotal; i++) csrEdgesData[i] = csrEdges[i];
-    const csrEdgesTex = createDataTexture(gl, csrWidth, csrHeight, csrEdgesData, gl.R32F, gl.RED);
-
     const csrDirsData = new Float32Array(csrWidth * csrHeight);
-    for (let i = 0; i < csrTotal; i++) csrDirsData[i] = csrDirs[i];
+    for (let i = 0; i < csrTotal; i++) {
+        const entry = data.csrEntries[i];
+        csrEdgesData[i] = entry & ~CSR_DIR_BIT;
+        csrDirsData[i] = entry & CSR_DIR_BIT ? 1 : 0;
+    }
+    const csrEdgesTex = createDataTexture(gl, csrWidth, csrHeight, csrEdgesData, gl.R32F, gl.RED);
     const csrDirsTex = createDataTexture(gl, csrWidth, csrHeight, csrDirsData, gl.R32F, gl.RED);
 
     // ── FBOs ─────────────────────────────────────────────────────────
@@ -441,14 +498,14 @@ export async function forceAtlas2WebGL2(
 
     // ── Programs ─────────────────────────────────────────────────────
 
-    const maxDegree = Math.max(...Array.from(csrOffsets).slice(1).map((v, i) => v - csrOffsets[i]), 0);
-    const repGravProg = linkProgram(gl, FULLSCREEN_QUAD_VS, buildRepGravFS(numNodes));
-    const attrProg    = linkProgram(gl, FULLSCREEN_QUAD_VS, buildAttractionFS(maxDegree));
-    const applyProg   = linkProgram(gl, FULLSCREEN_QUAD_VS, APPLY_FORCE_FS);
-
-    // ── Fullscreen VAO (empty — vertex shader uses gl_VertexID) ──────
+    const repGravProg = linkProgram(gl, FULLSCREEN_QUAD_VS, buildRepGravFS(flags));
+    const attrProg = linkProgram(gl, FULLSCREEN_QUAD_VS, buildAttractionFS(flags));
+    const applyProg = linkProgram(gl, FULLSCREEN_QUAD_VS, buildApplyForceFS(flags));
 
     const quadVAO = gl.createVertexArray()!;
+    gl.bindVertexArray(quadVAO);
+
+    const u = (p: WebGLProgram, name: string) => gl.getUniformLocation(p, name);
 
     // ── Iteration loop ───────────────────────────────────────────────
 
@@ -462,57 +519,52 @@ export async function forceAtlas2WebGL2(
         // --- Pass 1: repulsion + gravity → force texture ---
         gl.bindFramebuffer(gl.FRAMEBUFFER, forceFBO);
         gl.viewport(0, 0, forceTexWidth, forceTexHeight);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
         gl.disable(gl.BLEND);
 
         gl.useProgram(repGravProg);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, readNodeTex);
-        gl.uniform1i(gl.getUniformLocation(repGravProg, "uNodes"), 0);
-        gl.uniform1i(gl.getUniformLocation(repGravProg, "uNumNodes"), numNodes);
-        gl.uniform1i(gl.getUniformLocation(repGravProg, "uTexWidth"), forceTexWidth);
-        gl.uniform1f(gl.getUniformLocation(repGravProg, "uScalingRatio"), options.scalingRatio);
-        gl.uniform1f(gl.getUniformLocation(repGravProg, "uGravity"), options.gravity);
-        gl.uniform1f(gl.getUniformLocation(repGravProg, "uStrongGravity"), options.strongGravityMode ? 1.0 : 0.0);
-
-        gl.bindVertexArray(quadVAO);
+        gl.uniform1i(u(repGravProg, "uNodes"), 0);
+        gl.uniform1i(u(repGravProg, "uNumNodes"), numNodes);
+        gl.uniform1i(u(repGravProg, "uTexWidth"), forceTexWidth);
+        gl.uniform1i(u(repGravProg, "uNodeTexWidth"), nodeTexWidth);
+        gl.uniform1f(u(repGravProg, "uScalingRatio"), options.scalingRatio);
+        gl.uniform1f(u(repGravProg, "uGravity"), options.gravity);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
         // --- Pass 2: attraction (additive blend onto force texture) ---
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE);
+        if (numEdges > 0) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE);
 
-        gl.useProgram(attrProg);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, readNodeTex);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uNodes"), 0);
+            gl.useProgram(attrProg);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, readNodeTex);
+            gl.uniform1i(u(attrProg, "uNodes"), 0);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, csrOffsetsTex);
+            gl.uniform1i(u(attrProg, "uCSROffsets"), 1);
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, csrEdgesTex);
+            gl.uniform1i(u(attrProg, "uCSREdgeIdx"), 2);
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, csrDirsTex);
+            gl.uniform1i(u(attrProg, "uCSRDirs"), 3);
+            gl.activeTexture(gl.TEXTURE4);
+            gl.bindTexture(gl.TEXTURE_2D, edgeTex);
+            gl.uniform1i(u(attrProg, "uEdges"), 4);
 
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, csrOffsetsTex);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uCSROffsets"), 1);
+            gl.uniform1i(u(attrProg, "uNumNodes"), numNodes);
+            gl.uniform1i(u(attrProg, "uTexWidth"), forceTexWidth);
+            gl.uniform1i(u(attrProg, "uNodeTexWidth"), nodeTexWidth);
+            gl.uniform1i(u(attrProg, "uCSRWidth"), csrWidth);
+            gl.uniform1i(u(attrProg, "uOffsetsWidth"), offsetsWidth);
+            gl.uniform1i(u(attrProg, "uEdgeTexWidth"), edgeTexWidth);
+            gl.uniform1f(u(attrProg, "uAttractionCoefficient"), attractionCoefficient);
 
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, csrEdgesTex);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uCSREdgeIdx"), 2);
-
-        gl.activeTexture(gl.TEXTURE3);
-        gl.bindTexture(gl.TEXTURE_2D, csrDirsTex);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uCSRDirs"), 3);
-
-        gl.activeTexture(gl.TEXTURE4);
-        gl.bindTexture(gl.TEXTURE_2D, edgeTex);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uEdges"), 4);
-
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uNumNodes"), numNodes);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uTexWidth"), forceTexWidth);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uCSRWidth"), csrWidth);
-        gl.uniform1i(gl.getUniformLocation(attrProg, "uEdgeTexWidth"), edgeTexWidth);
-        gl.uniform1f(gl.getUniformLocation(attrProg, "uEdgeWeightInfluence"), options.edgeWeightInfluence);
-        gl.uniform1f(gl.getUniformLocation(attrProg, "uLinLogMode"), options.linLogMode ? 1.0 : 0.0);
-
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        gl.disable(gl.BLEND);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            gl.disable(gl.BLEND);
+        }
 
         // --- Pass 3: apply force → write new node state ---
         gl.bindFramebuffer(gl.FRAMEBUFFER, nodeFBOs[writeIdx]);
@@ -521,16 +573,15 @@ export async function forceAtlas2WebGL2(
         gl.useProgram(applyProg);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, readNodeTex);
-        gl.uniform1i(gl.getUniformLocation(applyProg, "uNodes"), 0);
-
+        gl.uniform1i(u(applyProg, "uNodes"), 0);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, forceTex);
-        gl.uniform1i(gl.getUniformLocation(applyProg, "uForces"), 1);
+        gl.uniform1i(u(applyProg, "uForces"), 1);
 
-        gl.uniform1i(gl.getUniformLocation(applyProg, "uNumNodes"), numNodes);
-        gl.uniform1i(gl.getUniformLocation(applyProg, "uTexWidth"), nodeTexWidth);
-        gl.uniform1i(gl.getUniformLocation(applyProg, "uForceTexWidth"), forceTexWidth);
-        gl.uniform1f(gl.getUniformLocation(applyProg, "uSlowDown"), options.slowDown);
+        gl.uniform1i(u(applyProg, "uNumNodes"), numNodes);
+        gl.uniform1i(u(applyProg, "uTexWidth"), nodeTexWidth);
+        gl.uniform1i(u(applyProg, "uForceTexWidth"), forceTexWidth);
+        gl.uniform1f(u(applyProg, "uSlowDown"), options.slowDown);
 
         gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
@@ -542,19 +593,18 @@ export async function forceAtlas2WebGL2(
     const readback = new Float32Array(nodeTexWidth * nodeTexHeight * 4);
     gl.readPixels(0, 0, nodeTexWidth, nodeTexHeight, gl.RGBA, gl.FLOAT, readback);
 
-    // Unpack from texture layout back to flat NODE_FIELDS array
     const result = new Float32Array(numNodes * NODE_FIELDS);
     for (let i = 0; i < numNodes; i++) {
-        const t0 = i * 2;
-        const t1 = t0 + 1;
+        const t0 = i * 2 * 4;
         const r = i * NODE_FIELDS;
-        result[r + 0] = readback[t0 * 4 + 0]; // x
-        result[r + 1] = readback[t0 * 4 + 1]; // y
-        result[r + 2] = readback[t0 * 4 + 2]; // dx
-        result[r + 3] = readback[t0 * 4 + 3]; // dy
-        result[r + 4] = readback[t1 * 4 + 0]; // mass
-        result[r + 5] = readback[t1 * 4 + 1]; // convergence
-        result[r + 6] = readback[t1 * 4 + 2]; // size
+        result[r + 0] = readback[t0 + 0]; // x
+        result[r + 1] = readback[t0 + 1]; // y
+        result[r + 2] = readback[t0 + 2]; // dx
+        result[r + 3] = readback[t0 + 3]; // dy
+        result[r + 4] = readback[t0 + 4]; // mass
+        result[r + 5] = readback[t0 + 5]; // convergence
+        result[r + 6] = readback[t0 + 6]; // size
+        result[r + 7] = readback[t0 + 7]; // fixed
     }
 
     // ── Cleanup ──────────────────────────────────────────────────────

@@ -6,10 +6,19 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run test:reference && npm run test:gpu",
+    "test:reference": "esbuild test/reference.test.ts --bundle --platform=node --format=cjs --outfile=.test-build/reference.test.cjs --log-level=warning && node .test-build/reference.test.cjs",
+    "test:gpu": "node test/gpu.test.cjs",
+    "bench": "node test/bench.cjs"
   },
   "devDependencies": {
+    "@types/node": "^26.1.0",
     "@webgpu/types": "^0.1.52",
+    "esbuild": "^0.28.1",
+    "graphology": "^0.26.0",
+    "graphology-layout-forceatlas2": "^0.10.1",
+    "playwright-core": "^1.61.1",
     "typescript": "^5.7.0"
   },
   "license": "MIT"
